@@ -80,7 +80,6 @@ class ArchiveService : Service() {
         val paths = intent.getStringArrayListExtra(EXTRA_PATHS) ?: return START_NOT_STICKY
         val destDirPath = intent.getStringExtra(EXTRA_DEST_DIR) ?: ""
         val deleteSource = intent.getBooleanExtra(EXTRA_DELETE_SOURCE, false)
-        val singleFolder = intent.getBooleanExtra(EXTRA_SINGLE_FOLDER, false)
         val splitRaw = intent.getStringExtra(EXTRA_SPLIT_RAW) ?: "1G"
 
         cancelledFlag = false
@@ -113,11 +112,11 @@ class ArchiveService : Service() {
                         try {
                             val result = ArchiveExtractor.extractFiles(
                                 files = listOf(file),
-                                destRoot = destBase,
-                                singleFolderMode = singleFolder,
-                                isCancelled = { cancelledFlag }
+                                destRoot = destBase
                             ) { currentName, pct ->
-                                updateProgress("$prefix Extrayendo $currentName ($pct%)", pct)
+                                if (!cancelledFlag) {
+                                    updateProgress("$prefix Extrayendo $currentName ($pct%)", pct)
+                                }
                             }
 
                             if (!cancelledFlag && result.okCount > 0 && result.errorCount == 0) {
