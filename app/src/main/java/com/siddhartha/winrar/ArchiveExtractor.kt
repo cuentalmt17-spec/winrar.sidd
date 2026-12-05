@@ -1,261 +1,169 @@
 package com.siddhartha.winrar
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
-import android.content.Context
-import android.content.Intent
-import android.os.Build
-import android.os.IBinder
-import androidx.core.app.NotificationCompat
-import kotlinx.coroutines.CoroutineScope
+import com.github.junrar.Archive
+import com.github.junrar.rarfile.FileHeader
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.zip.ZipInputStream
 
-data class TaskProgressState(
-    val isRunning: Boolean = false,
-    val statusText: String = "",
-    val progress: Int = 0,
-    val finishedMessage: String? = null
-)
+object ArchiveExtractor {
 
-class ArchiveService : Service() {
+    private const val BUFFER_SIZE = 65536 // 64 KB para mayor velocidad en archivos grandes
 
-    companion object {
-        const val CHANNEL_ID = "sidd_winrar_tasks_channel"
-        const val NOTIF_ID = 1001
+    data class ExtractResult(
+        val okCount: Int,
+        val errorCount: Int,
+        val errors: List<String> = emptyList()
+    )
 
-        const val ACTION_EXTRACT = "ACTION_EXTRACT"
-        const val ACTION_SPLIT = "ACTION_SPLIT"
-        const val ACTION_MERGE = "ACTION_MERGE"
-        const val ACTION_STOP = "ACTION_STOP"
+    suspend fun extractFiles(
+        files: List<File>,
+        destRoot: File,
+        onProgress: (currentFile: String, percent: Int) -> Unit = { _, _ -> }
+    ): ExtractResult = withContext(Dispatchers.IO) {
+        var okCount = 0
+        var errorCount = 0
+        val errors = mutableListOf<String>()
 
-        const val EXTRA_PATHS = "EXTRA_PATHS"
-        const val EXTRA_DEST_DIR = "EXTRA_DEST_DIR"
-        const val EXTRA_DELETE_SOURCE = "EXTRA_DELETE_SOURCE"
-        const val EXTRA_SINGLE_FOLDER = "EXTRA_SINGLE_FOLDER"
-        const val EXTRA_SPLIT_RAW = "EXTRA_SPLIT_RAW"
-
-        private val _state = MutableStateFlow(TaskProgressState())
-        val state: StateFlow<TaskProgressState> = _state
-    }
-
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var currentJob: Job? = null
-
-    @Volatile
-    private var cancelledFlag = false
-
-    private var lastNotifTimeMs = 0L
-    private var lastNotifProgress = -1
-
-    override fun onCreate() {
-        super.onCreate()
-        createNotificationChannel()
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: return START_NOT_STICKY
-
-        if (action == ACTION_STOP) {
-            cancelledFlag = true
-            currentJob?.cancel()
-            _state.value = TaskProgressState(
-                isRunning = false,
-                finishedMessage = "Operación detenida por el usuario"
-            )
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
+        if (!destRoot.exists()) {
+            destRoot.mkdirs()
         }
 
-        val paths = intent.getStringArrayListExtra(EXTRA_PATHS) ?: return START_NOT_STICKY
-        val destDirPath = intent.getStringExtra(EXTRA_DEST_DIR) ?: ""
-        val deleteSource = intent.getBooleanExtra(EXTRA_DELETE_SOURCE, false)
-        val splitRaw = intent.getStringExtra(EXTRA_SPLIT_RAW) ?: "1G"
+        val totalFiles = files.size.coerceAtLeast(1)
 
-        cancelledFlag = false
-        lastNotifTimeMs = 0L
-        lastNotifProgress = -1
-        startForeground(NOTIF_ID, buildNotification("Iniciando tarea...", 0))
+        files.forEachIndexed { index, archiveFile ->
+            val basePercent = (index * 100) / totalFiles
+            withContext(Dispatchers.Main) {
+                onProgress(archiveFile.name, basePercent)
+            }
 
-        currentJob?.cancel()
-        currentJob = serviceScope.launch {
-            var okCount = 0
-            var failCount = 0
-            val errors = mutableListOf<String>()
-            val total = paths.size
+            try {
+                val targetFolder = File(destRoot, archiveFile.nameWithoutExtension)
+                if (!targetFolder.exists()) {
+                    targetFolder.mkdirs()
+                }
 
-            for ((index, path) in paths.withIndex()) {
-                if (cancelledFlag) break
-                val file = File(path)
-                val prefix = "[${index + 1}/$total]"
-
-                when (action) {
-                    ACTION_EXTRACT -> {
-                        val destBase = if (destDirPath.isNotBlank()) {
-                            File(destDirPath)
-                        } else {
-                            file.parentFile ?: File("/storage/emulated/0")
-                        }
-
-                        updateProgress("$prefix Extrayendo ${file.name}", 0, forceNotification = true)
-
-                        try {
-                            val result = ArchiveExtractor.extractFiles(
-                                files = listOf(file),
-                                destRoot = destBase
-                            ) { currentName, pct ->
-                                if (!cancelledFlag) {
-                                    updateProgress("$prefix Extrayendo $currentName ($pct%)", pct)
-                                }
-                            }
-
-                            if (!cancelledFlag && result.okCount > 0 && result.errorCount == 0) {
-                                okCount++
-                                if (deleteSource && file.exists()) {
-                                    file.delete()
-                                }
-                            } else if (!cancelledFlag) {
-                                failCount++
-                                result.errors.firstOrNull()?.let { errors.add(it) }
-                            }
-                        } catch (e: Exception) {
-                            if (!cancelledFlag) {
-                                failCount++
-                                errors.add("${file.name}: ${e.localizedMessage ?: "error al extraer"}")
+                when (archiveFile.extension.lowercase()) {
+                    "zip" -> {
+                        extractZip(archiveFile, targetFolder) { entryPercent ->
+                            val combined = basePercent + (entryPercent / totalFiles)
+                            withContext(Dispatchers.Main) {
+                                onProgress(archiveFile.name, combined.coerceIn(0, 100))
                             }
                         }
+                        okCount++
                     }
-
-                    ACTION_SPLIT -> {
-                        val baseDir = file.parentFile ?: File("/storage/emulated/0")
-                        val chunkBytes = FileEngine.parseSplitBytes(splitRaw)
-                        val tag = FileEngine.formatSizeTag(splitRaw)
-                        updateProgress("$prefix Partiendo ${file.name}", 0, forceNotification = true)
-                        val success = try {
-                            FileEngine.splitFile(
-                                sourceFile = file,
-                                baseDir = baseDir,
-                                chunkSizeBytes = chunkBytes,
-                                sizeTag = tag,
-                                rawCommand = splitRaw,
-                                isCancelled = { cancelledFlag },
-                                onProgress = { pct -> updateProgress("$prefix Partiendo ${file.name}", pct) }
-                            )
-                        } catch (e: Exception) {
-                            false
+                    "rar" -> {
+                        extractRar(archiveFile, targetFolder) { entryPercent ->
+                            val combined = basePercent + (entryPercent / totalFiles)
+                            withContext(Dispatchers.Main) {
+                                onProgress(archiveFile.name, combined.coerceIn(0, 100))
+                            }
                         }
-                        if (success) okCount++ else failCount++
+                        okCount++
                     }
+                    else -> {
+                        errorCount++
+                        errors.add("${archiveFile.name}: formato no soportado (.${archiveFile.extension})")
+                    }
+                }
+            } catch (e: Exception) {
+                errorCount++
+                errors.add("${archiveFile.name}: ${e.localizedMessage ?: "error al extraer"}")
+            }
+        }
 
-                    ACTION_MERGE -> {
-                        updateProgress("$prefix Uniendo ${file.name}", 0, forceNotification = true)
-                        val success = try {
-                            FileEngine.mergeParts(
-                                firstPartFile = file,
-                                deletePartsAfter = deleteSource,
-                                isCancelled = { cancelledFlag },
-                                onProgress = { pct -> updateProgress("$prefix Uniendo ${file.name}", pct) }
-                            )
-                        } catch (e: Exception) {
-                            false
+        withContext(Dispatchers.Main) {
+            onProgress("Listo", 100)
+        }
+
+        ExtractResult(okCount, errorCount, errors)
+    }
+
+    private suspend fun extractZip(
+        zipFile: File,
+        destDir: File,
+        onEntryProgress: suspend (Int) -> Unit
+    ) {
+        val totalSize = zipFile.length().coerceAtLeast(1L)
+        var bytesReadTotal = 0L
+        var lastReportedPercent = -1
+
+        ZipInputStream(BufferedInputStream(FileInputStream(zipFile), BUFFER_SIZE)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val outFile = safeResolve(destDir, entry.name)
+                if (entry.isDirectory) {
+                    outFile.mkdirs()
+                } else {
+                    outFile.parentFile?.mkdirs()
+                    BufferedOutputStream(FileOutputStream(outFile), BUFFER_SIZE).use { bos ->
+                        val buffer = ByteArray(BUFFER_SIZE)
+                        var len: Int
+                        while (zis.read(buffer).also { len = it } != -1) {
+                            bos.write(buffer, 0, len)
+                            bytesReadTotal += len
+                            val pct = ((bytesReadTotal * 100) / totalSize).toInt().coerceIn(0, 100)
+                            if (pct != lastReportedPercent) {
+                                lastReportedPercent = pct
+                                onEntryProgress(pct)
+                            }
                         }
-                        if (success) okCount++ else failCount++
+                        bos.flush()
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+    }
+
+    private suspend fun extractRar(
+        rarFile: File,
+        destDir: File,
+        onEntryProgress: suspend (Int) -> Unit
+    ) {
+        val totalSize = rarFile.length().coerceAtLeast(1L)
+        var bytesExtractedTotal = 0L
+        var lastReportedPercent = -1
+
+        Archive(rarFile).use { archive ->
+            val headers: List<FileHeader> = archive.fileHeaders
+            for (header in headers) {
+                val entryName = header.fileName.replace('\\', '/')
+                val outFile = safeResolve(destDir, entryName)
+
+                if (header.isDirectory) {
+                    outFile.mkdirs()
+                } else {
+                    outFile.parentFile?.mkdirs()
+                    BufferedOutputStream(FileOutputStream(outFile), BUFFER_SIZE).use { bos ->
+                        archive.extractFile(header, bos)
+                        bos.flush()
+                    }
+                    bytesExtractedTotal += header.fullUnpackSize.coerceAtLeast(header.packSize).coerceAtLeast(0L)
+                    val pct = ((bytesExtractedTotal * 100) / totalSize).toInt().coerceIn(0, 100)
+                    if (pct != lastReportedPercent) {
+                        lastReportedPercent = pct
+                        onEntryProgress(pct)
                     }
                 }
             }
-
-            val summary = if (cancelledFlag) {
-                "Proceso detenido"
-            } else if (failCount == 0) {
-                "Completado ($okCount/$total)"
-            } else {
-                val detail = errors.firstOrNull()?.let { "\n$it" } ?: ""
-                "Finalizado: $okCount OK, $failCount con error$detail"
-            }
-
-            _state.value = TaskProgressState(
-                isRunning = false,
-                statusText = summary,
-                progress = 100,
-                finishedMessage = summary
-            )
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
-
-        return START_NOT_STICKY
-    }
-
-    private fun updateProgress(status: String, progress: Int, forceNotification: Boolean = false) {
-        val clamped = progress.coerceIn(0, 100)
-        _state.value = TaskProgressState(
-            isRunning = true,
-            statusText = status,
-            progress = clamped
-        )
-
-        val now = System.currentTimeMillis()
-        val progressChanged = clamped != lastNotifProgress
-        val enoughTimePassed = (now - lastNotifTimeMs) >= 250L
-
-        if (forceNotification || (progressChanged && enoughTimePassed) || clamped == 100) {
-            lastNotifTimeMs = now
-            lastNotifProgress = clamped
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.notify(NOTIF_ID, buildNotification(status, clamped))
         }
     }
 
-    private fun buildNotification(text: String, progress: Int): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val stopIntent = PendingIntent.getService(
-            this, 1,
-            Intent(this, ArchiveService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(text)
-            .setContentIntent(openIntent)
-            .setOnlyAlertOnce(true)
-            .setOngoing(true)
-            .setProgress(100, progress, false)
-            .addAction(android.R.drawable.ic_delete, getString(R.string.btn_stop), stopIntent)
-            .build()
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Tareas de ${getString(R.string.app_name)}",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
+    private fun safeResolve(destDir: File, entryName: String): File {
+        val target = File(destDir, entryName)
+        val destCanonical = destDir.canonicalPath
+        val targetCanonical = target.canonicalPath
+        if (!targetCanonical.startsWith(destCanonical + File.separator) && targetCanonical != destCanonical) {
+            throw SecurityException("Ruta inválida en el archivo comprimido: $entryName")
         }
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onDestroy() {
-        super.onDestroy()
-        serviceScope.cancel()
+        return target
     }
 }
