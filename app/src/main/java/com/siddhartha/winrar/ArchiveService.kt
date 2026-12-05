@@ -50,8 +50,12 @@ class ArchiveService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var currentJob: Job? = null
+
     @Volatile
     private var cancelledFlag = false
+
+    private var lastNotifTimeMs = 0L
+    private var lastNotifProgress = -1
 
     override fun onCreate() {
         super.onCreate()
@@ -75,17 +79,20 @@ class ArchiveService : Service() {
 
         val paths = intent.getStringArrayListExtra(EXTRA_PATHS) ?: return START_NOT_STICKY
         val destDirPath = intent.getStringExtra(EXTRA_DEST_DIR) ?: ""
-        val deleteSource = intent.getBooleanExtra(EXTRA_DELETE_SOURCE, true)
+        val deleteSource = intent.getBooleanExtra(EXTRA_DELETE_SOURCE, false)
         val singleFolder = intent.getBooleanExtra(EXTRA_SINGLE_FOLDER, false)
         val splitRaw = intent.getStringExtra(EXTRA_SPLIT_RAW) ?: "1G"
 
         cancelledFlag = false
+        lastNotifTimeMs = 0L
+        lastNotifProgress = -1
         startForeground(NOTIF_ID, buildNotification("Iniciando tarea...", 0))
 
         currentJob?.cancel()
         currentJob = serviceScope.launch {
             var okCount = 0
             var failCount = 0
+            val errors = mutableListOf<String>()
             val total = paths.size
 
             for ((index, path) in paths.withIndex()) {
@@ -95,28 +102,46 @@ class ArchiveService : Service() {
 
                 when (action) {
                     ACTION_EXTRACT -> {
-                        val destBase = if (destDirPath.isNotBlank()) File(destDirPath) else (file.parentFile ?: File("/storage/emulated/0"))
-                        updateProgress("$prefix Extrayendo ${file.name}", 0)
-                        val success = try {
-                            FileEngine.extractZip(
-                                zipFile = file,
-                                destBaseDir = destBase,
-                                singleFolderMode = singleFolder,
-                                deleteSourceAfter = deleteSource,
-                                isCancelled = { cancelledFlag },
-                                onProgress = { pct -> updateProgress("$prefix Extrayendo ${file.name}", pct) }
-                            )
-                        } catch (e: Exception) {
-                            false
+                        val destBase = if (destDirPath.isNotBlank()) {
+                            File(destDirPath)
+                        } else {
+                            file.parentFile ?: File("/storage/emulated/0")
                         }
-                        if (success) okCount++ else failCount++
+
+                        updateProgress("$prefix Extrayendo ${file.name}", 0, forceNotification = true)
+
+                        try {
+                            val result = ArchiveExtractor.extractFiles(
+                                files = listOf(file),
+                                destRoot = destBase,
+                                singleFolderMode = singleFolder,
+                                isCancelled = { cancelledFlag }
+                            ) { currentName, pct ->
+                                updateProgress("$prefix Extrayendo $currentName ($pct%)", pct)
+                            }
+
+                            if (!cancelledFlag && result.okCount > 0 && result.errorCount == 0) {
+                                okCount++
+                                if (deleteSource && file.exists()) {
+                                    file.delete()
+                                }
+                            } else if (!cancelledFlag) {
+                                failCount++
+                                result.errors.firstOrNull()?.let { errors.add(it) }
+                            }
+                        } catch (e: Exception) {
+                            if (!cancelledFlag) {
+                                failCount++
+                                errors.add("${file.name}: ${e.localizedMessage ?: "error al extraer"}")
+                            }
+                        }
                     }
 
                     ACTION_SPLIT -> {
                         val baseDir = file.parentFile ?: File("/storage/emulated/0")
                         val chunkBytes = FileEngine.parseSplitBytes(splitRaw)
                         val tag = FileEngine.formatSizeTag(splitRaw)
-                        updateProgress("$prefix Partiendo ${file.name}", 0)
+                        updateProgress("$prefix Partiendo ${file.name}", 0, forceNotification = true)
                         val success = try {
                             FileEngine.splitFile(
                                 sourceFile = file,
@@ -134,7 +159,7 @@ class ArchiveService : Service() {
                     }
 
                     ACTION_MERGE -> {
-                        updateProgress("$prefix Uniendo ${file.name}", 0)
+                        updateProgress("$prefix Uniendo ${file.name}", 0, forceNotification = true)
                         val success = try {
                             FileEngine.mergeParts(
                                 firstPartFile = file,
@@ -155,7 +180,8 @@ class ArchiveService : Service() {
             } else if (failCount == 0) {
                 "Completado ($okCount/$total)"
             } else {
-                "Finalizado: $okCount OK, $failCount con error (solo .zip soportado en V1)"
+                val detail = errors.firstOrNull()?.let { "\n$it" } ?: ""
+                "Finalizado: $okCount OK, $failCount con error$detail"
             }
 
             _state.value = TaskProgressState(
@@ -171,14 +197,24 @@ class ArchiveService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun updateProgress(status: String, progress: Int) {
+    private fun updateProgress(status: String, progress: Int, forceNotification: Boolean = false) {
+        val clamped = progress.coerceIn(0, 100)
         _state.value = TaskProgressState(
             isRunning = true,
             statusText = status,
-            progress = progress
+            progress = clamped
         )
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIF_ID, buildNotification(status, progress))
+
+        val now = System.currentTimeMillis()
+        val progressChanged = clamped != lastNotifProgress
+        val enoughTimePassed = (now - lastNotifTimeMs) >= 250L
+
+        if (forceNotification || (progressChanged && enoughTimePassed) || clamped == 100) {
+            lastNotifTimeMs = now
+            lastNotifProgress = clamped
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(NOTIF_ID, buildNotification(status, clamped))
+        }
     }
 
     private fun buildNotification(text: String, progress: Int): Notification {
