@@ -111,6 +111,7 @@ class ArchiveService : Service() {
 
                         try {
                             val result = ArchiveExtractor.extractFiles(
+                                context = this@ArchiveService,
                                 files = listOf(file),
                                 destRoot = destBase
                             ) { currentName, pct ->
