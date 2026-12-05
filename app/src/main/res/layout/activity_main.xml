@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:app="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/bg_gradient_main"
@@ -24,11 +24,11 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="WINRAR"
+                android:text="@string/app_name"
                 android:textColor="@color/emerald_primary"
                 android:textSize="20sp"
                 android:textStyle="bold"
-                android:letterSpacing="0.08" />
+                android:letterSpacing="0.06" />
 
             <TextView
                 android:id="@+id/tvCurrentPath"
@@ -221,7 +221,7 @@
             android:progressTint="@color/emerald_primary" />
     </LinearLayout>
 
-    <!-- Barra de navegación rápida (Volver atrás / Filtro) -->
+    <!-- Barra de navegación rápida -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
