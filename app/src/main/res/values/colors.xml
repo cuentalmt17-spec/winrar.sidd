@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_top">#0D1014</color>
+    <color name="bg_bottom">#151921</color>
+    <color name="surface_card">#1B202A</color>
+    <color name="surface_card_alt">#222834</color>
+    <color name="stroke_subtle">#2D3545</color>
+
+    <color name="emerald_primary">#10B981</color>
+    <color name="emerald_dark">#059669</color>
+    <color name="emerald_tint">#1A10B981</color>
+
+    <color name="text_primary">#F3F4F6</color>
+    <color name="text_secondary">#9CA3AF</color>
+    <color name="text_muted">#6B7280</color>
+
+    <color name="danger_red">#EF4444</color>
+    <color name="warning_amber">#F59E0B</color>
+</resources>
