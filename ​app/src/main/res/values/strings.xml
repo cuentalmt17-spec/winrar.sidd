@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sidd Winrar</string>
+    <string name="grant_permission">Conceder acceso a archivos</string>
+    <string name="permission_desc">Se requiere permiso de almacenamiento para explorar, extraer, partir y unir archivos.</string>
+    <string name="btn_extract">Extraer</string>
+    <string name="btn_split">Partir</string>
+    <string name="btn_merge">Unir</string>
+    <string name="btn_options">Opciones</string>
+    <string name="btn_select_all">Todo</string>
+    <string name="btn_stop">Detener</string>
+</resources>
