@@ -1,5 +1,6 @@
 package com.siddhartha.winrar
 
+import android.content.Context
 import com.github.junrar.Archive
 import com.github.junrar.rarfile.FileHeader
 import kotlinx.coroutines.Dispatchers
@@ -13,7 +14,7 @@ import java.util.zip.ZipInputStream
 
 object ArchiveExtractor {
 
-    private const val BUFFER_SIZE = 65536 // 64 KB para mayor velocidad en archivos grandes
+    private const val BUFFER_SIZE = 65536
 
     data class ExtractResult(
         val okCount: Int,
@@ -22,6 +23,7 @@ object ArchiveExtractor {
     )
 
     suspend fun extractFiles(
+        context: Context,
         files: List<File>,
         destRoot: File,
         onProgress: (currentFile: String, percent: Int) -> Unit = { _, _ -> }
@@ -34,6 +36,7 @@ object ArchiveExtractor {
             destRoot.mkdirs()
         }
 
+        val native7z = File(context.applicationInfo.nativeLibraryDir, "lib7z.so")
         val totalFiles = files.size.coerceAtLeast(1)
 
         files.forEachIndexed { index, archiveFile ->
@@ -49,24 +52,41 @@ object ArchiveExtractor {
                 }
 
                 when (archiveFile.extension.lowercase()) {
-                    "zip" -> {
-                        extractZip(archiveFile, targetFolder) { entryPercent ->
-                            val combined = basePercent + (entryPercent / totalFiles)
-                            withContext(Dispatchers.Main) {
-                                onProgress(archiveFile.name, combined.coerceIn(0, 100))
+                    "rar", "zip", "7z" -> {
+                        if (native7z.exists() && native7z.canExecute()) {
+                            extractWith7z(
+                                binary7z = native7z,
+                                archiveFile = archiveFile,
+                                destDir = targetFolder
+                            ) { entryPercent ->
+                                val combined = basePercent + (entryPercent / totalFiles)
+                                withContext(Dispatchers.Main) {
+                                    onProgress(archiveFile.name, combined.coerceIn(0, 100))
+                                }
                             }
-                        }
-                        okCount++
-                    }
-                    "rar" -> {
-                        extractRar(archiveFile, targetFolder) { entryPercent ->
-                            val combined = basePercent + (entryPercent / totalFiles)
-                            withContext(Dispatchers.Main) {
-                                onProgress(archiveFile.name, combined.coerceIn(0, 100))
+                            okCount++
+                        } else if (archiveFile.extension.equals("zip", ignoreCase = true)) {
+                            extractZipFallback(archiveFile, targetFolder) { entryPercent ->
+                                val combined = basePercent + (entryPercent / totalFiles)
+                                withContext(Dispatchers.Main) {
+                                    onProgress(archiveFile.name, combined.coerceIn(0, 100))
+                                }
                             }
+                            okCount++
+                        } else if (archiveFile.extension.equals("rar", ignoreCase = true)) {
+                            extractRarFallback(archiveFile, targetFolder) { entryPercent ->
+                                val combined = basePercent + (entryPercent / totalFiles)
+                                withContext(Dispatchers.Main) {
+                                    onProgress(archiveFile.name, combined.coerceIn(0, 100))
+                                }
+                            }
+                            okCount++
+                        } else {
+                            errorCount++
+                            errors.add("${archiveFile.name}: falta lib7z.so para .${archiveFile.extension}")
                         }
-                        okCount++
                     }
+
                     else -> {
                         errorCount++
                         errors.add("${archiveFile.name}: formato no soportado (.${archiveFile.extension})")
@@ -74,7 +94,7 @@ object ArchiveExtractor {
                 }
             } catch (e: Exception) {
                 errorCount++
-                errors.add("${archiveFile.name}: ${e.localizedMessage ?: "error al extraer"}")
+                errors.add("${archiveFile.name}: ${e::class.simpleName}: ${e.message ?: "error al extraer"}")
             }
         }
 
@@ -85,7 +105,85 @@ object ArchiveExtractor {
         ExtractResult(okCount, errorCount, errors)
     }
 
-    private suspend fun extractZip(
+    private suspend fun extractWith7z(
+        binary7z: File,
+        archiveFile: File,
+        destDir: File,
+        onEntryProgress: suspend (Int) -> Unit
+    ) {
+        val cmd = listOf(
+            binary7z.absolutePath,
+            "x",
+            archiveFile.absolutePath,
+            "-o${destDir.absolutePath}",
+            "-bd",
+            "-aoa",
+            "-p-"
+        )
+
+        val process = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .start()
+
+        val expectedSize = archiveFile.length().coerceAtLeast(1L)
+        var lastPct = -1
+        var finished = false
+
+        val readerThread = Thread {
+            try {
+                process.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { line ->
+                        val percentMatch = Regex("""(\d+)%""").find(line)
+                        if (percentMatch != null) {
+                            val pct = percentMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 100)
+                            if (pct != null && pct != lastPct) {
+                                lastPct = pct
+                            }
+                        } else {
+                            val currentExtracted = calcFolderSize(destDir)
+                            val pct = ((currentExtracted * 100) / expectedSize).toInt().coerceIn(0, 99)
+                            if (pct > lastPct) {
+                                lastPct = pct
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        readerThread.start()
+
+        while (!finished) {
+            if (process.waitFor(300, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                finished = true
+            } else {
+                val currentExtracted = calcFolderSize(destDir)
+                val pct = ((currentExtracted * 100) / expectedSize).toInt().coerceIn(0, 99)
+                if (pct != lastPct) {
+                    lastPct = pct
+                    onEntryProgress(pct)
+                }
+            }
+        }
+
+        readerThread.join(1000)
+        val exitCode = process.exitValue()
+        if (exitCode != 0) {
+            throw RuntimeException("7z salió con código $exitCode")
+        }
+        onEntryProgress(100)
+    }
+
+    private fun calcFolderSize(dir: File): Long {
+        if (!dir.exists()) return 0L
+        var total = 0L
+        dir.walkTopDown().forEach { f ->
+            if (f.isFile) total += f.length()
+        }
+        return total
+    }
+
+    private suspend fun extractZipFallback(
         zipFile: File,
         destDir: File,
         onEntryProgress: suspend (Int) -> Unit
@@ -123,7 +221,7 @@ object ArchiveExtractor {
         }
     }
 
-    private suspend fun extractRar(
+    private suspend fun extractRarFallback(
         rarFile: File,
         destDir: File,
         onEntryProgress: suspend (Int) -> Unit
