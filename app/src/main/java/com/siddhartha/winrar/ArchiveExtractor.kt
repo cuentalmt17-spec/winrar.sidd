@@ -92,9 +92,11 @@ object ArchiveExtractor {
                         errors.add("${archiveFile.name}: formato no soportado (.${archiveFile.extension})")
                     }
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 errorCount++
-                errors.add("${archiveFile.name}: ${e::class.simpleName}: ${e.message ?: "error al extraer"}")
+                val causeMsg = t.cause?.let { " | causa: ${it.javaClass.simpleName}: ${it.message}" } ?: ""
+                val detail = "${t.javaClass.simpleName}: ${t.message ?: "sin mensaje"}$causeMsg"
+                errors.add("${archiveFile.name}: $detail")
             }
         }
 
@@ -128,11 +130,15 @@ object ArchiveExtractor {
         val expectedSize = archiveFile.length().coerceAtLeast(1L)
         var lastPct = -1
         var finished = false
+        val outputBuilder = StringBuilder()
 
         val readerThread = Thread {
             try {
                 process.inputStream.bufferedReader().useLines { lines ->
                     lines.forEach { line ->
+                        if (outputBuilder.length < 4000) {
+                            outputBuilder.append(line).append('\n')
+                        }
                         val percentMatch = Regex("""(\d+)%""").find(line)
                         if (percentMatch != null) {
                             val pct = percentMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 100)
@@ -169,7 +175,8 @@ object ArchiveExtractor {
         readerThread.join(1000)
         val exitCode = process.exitValue()
         if (exitCode != 0) {
-            throw RuntimeException("7z salió con código $exitCode")
+            val extraOutput = outputBuilder.toString().trim().takeLast(300)
+            throw RuntimeException("7z código $exitCode${if (extraOutput.isNotEmpty()) " -> $extraOutput" else ""}")
         }
         onEntryProgress(100)
     }
